@@ -4,6 +4,7 @@ import org.jobrunr.server.dashboard.CpuAllocationIrregularityNotification;
 import org.jobrunr.server.dashboard.DashboardNotificationManager;
 import org.jobrunr.storage.BackgroundJobServerStatus;
 import org.jobrunr.storage.ServerTimedOutException;
+import org.jobrunr.storage.StorageException;
 import org.jobrunr.storage.StorageProvider;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -21,11 +22,17 @@ public class ServerZooKeeper implements Runnable {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(ServerZooKeeper.class);
 
+    //how long heartbeat storage failures are tolerated before shutting down
+    static final String STORAGE_OUTAGE_TOLERANCE_PROPERTY = "jobrunr.server.storage-outage-tolerance-seconds";
+    private static final Duration DEFAULT_STORAGE_OUTAGE_TOLERANCE = Duration.ofMinutes(5);
+
     private final BackgroundJobServer backgroundJobServer;
     private final StorageProvider storageProvider;
     private final DashboardNotificationManager dashboardNotificationManager;
     private final Duration timeoutDuration;
     private final AtomicInteger restartAttempts;
+    private final Duration storageOutageTolerance;
+    private volatile Instant storageOutageStartedAt;
     private UUID masterId;
     private Instant lastSignalAlive;
     private Instant lastServerTimeoutCheck;
@@ -36,6 +43,7 @@ public class ServerZooKeeper implements Runnable {
         this.dashboardNotificationManager = backgroundJobServer.getDashboardNotificationManager();
         this.timeoutDuration = backgroundJobServer.getConfiguration().getPollInterval().multipliedBy(backgroundJobServer.getConfiguration().getServerTimeoutPollIntervalMultiplicand());
         this.restartAttempts = new AtomicInteger();
+        this.storageOutageTolerance = storageOutageToleranceFromSystemProperty();
         this.lastSignalAlive = Instant.now();
         this.lastServerTimeoutCheck = Instant.now();
         if (LOGGER.isTraceEnabled()) LOGGER.trace(systemSupportsSleepDetection()
@@ -53,6 +61,8 @@ public class ServerZooKeeper implements Runnable {
             } else {
                 signalBackgroundJobServerAliveAndDoZooKeeping();
             }
+        } catch (StorageException e) {
+            handleStorageUnavailable(e);
         } catch (Throwable shouldNotHappen) {
             LOGGER.error("An unrecoverable error occurred. Shutting down {}...", backgroundJobServer, shouldNotHappen);
             if (masterId == null) backgroundJobServer.setIsMaster(null);
@@ -73,6 +83,7 @@ public class ServerZooKeeper implements Runnable {
     private void announceBackgroundJobServer() {
         final BackgroundJobServerStatus serverStatus = backgroundJobServer.getServerStatus();
         storageProvider.announceBackgroundJobServer(serverStatus);
+        endStorageOutageIfAny();
         determineIfCurrentBackgroundJobServerIsMaster();
         lastSignalAlive = serverStatus.getLastHeartbeat();
     }
@@ -80,6 +91,7 @@ public class ServerZooKeeper implements Runnable {
     private void signalBackgroundJobServerAliveAndDoZooKeeping() {
         try {
             signalBackgroundJobServerAlive();
+            endStorageOutageIfAny();
             deleteServersThatTimedOut();
             determineIfCurrentBackgroundJobServerIsMaster();
         } catch (ServerTimedOutException e) {
@@ -96,8 +108,45 @@ public class ServerZooKeeper implements Runnable {
     private void signalBackgroundJobServerAlive() {
         final BackgroundJobServerStatus serverStatus = backgroundJobServer.getServerStatus();
         storageProvider.signalBackgroundJobServerAlive(serverStatus);
-        cpuAllocationIrregularity(lastSignalAlive, serverStatus.getLastHeartbeat()).ifPresent(amountOfSeconds -> dashboardNotificationManager.notify(new CpuAllocationIrregularityNotification(amountOfSeconds)));
+        //the gap after a storage outage is not a CPU allocation irregularity
+        if (storageOutageStartedAt == null) {
+            cpuAllocationIrregularity(lastSignalAlive, serverStatus.getLastHeartbeat()).ifPresent(amountOfSeconds -> dashboardNotificationManager.notify(new CpuAllocationIrregularityNotification(amountOfSeconds)));
+        }
         lastSignalAlive = serverStatus.getLastHeartbeat();
+    }
+
+    private void handleStorageUnavailable(StorageException e) {
+        final Instant now = Instant.now();
+        if (storageOutageStartedAt == null) {
+            storageOutageStartedAt = now;
+            backgroundJobServer.setStorageOutageInProgress(true);
+            LOGGER.warn("{} could not reach the StorageProvider. Retrying every poll interval for up to {}.", backgroundJobServer, storageOutageTolerance, e);
+            return;
+        }
+        final Duration outageDuration = Duration.between(storageOutageStartedAt, now);
+        if (outageDuration.compareTo(storageOutageTolerance) >= 0) {
+            LOGGER.error("FATAL - {} could not reach the StorageProvider for {} (tolerance {}). Shutting down.", backgroundJobServer, outageDuration, storageOutageTolerance, e);
+            if (masterId == null) backgroundJobServer.setIsMaster(null);
+            new Thread(this::stopServer).start();
+        } else {
+            LOGGER.info("{} still cannot reach the StorageProvider ({} of {} tolerated). Retrying.", backgroundJobServer, outageDuration, storageOutageTolerance);
+        }
+    }
+
+    //on recovery, give other servers one full timeout to report in before removing any of them
+    private void endStorageOutageIfAny() {
+        final Instant startedAt = storageOutageStartedAt;
+        if (startedAt == null) return;
+        storageOutageStartedAt = null;
+        backgroundJobServer.setStorageOutageInProgress(false);
+        final Instant now = Instant.now();
+        this.lastServerTimeoutCheck = now;
+        LOGGER.info("{} reached the StorageProvider again after {}. Delaying timed-out server cleanup by {}.", backgroundJobServer, Duration.between(startedAt, now), timeoutDuration);
+    }
+
+    private static Duration storageOutageToleranceFromSystemProperty() {
+        final Long seconds = Long.getLong(STORAGE_OUTAGE_TOLERANCE_PROPERTY);
+        return (seconds != null && seconds > 0) ? Duration.ofSeconds(seconds) : DEFAULT_STORAGE_OUTAGE_TOLERANCE;
     }
 
     private void deleteServersThatTimedOut() {

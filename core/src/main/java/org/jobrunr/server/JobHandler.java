@@ -32,19 +32,31 @@ public abstract class JobHandler implements Runnable {
     public void run() {
         if (backgroundJobServer.isNotReadyToProcessJobs()) return;
 
+        if (backgroundJobServer.isStorageOutageInProgress()) {
+            LOGGER.debug("Storage outage in progress, skipping run.");
+            return;
+        }
+
         try (PeriodicTaskRunInfo runInfo = taskStatistics.startRun(backgroundJobServerConfiguration())) {
             tasks.forEach(task -> task.run(runInfo));
             runInfo.markRunAsSucceeded();
+            LOGGER.info("{} run succeeded at {}", getClass().getSimpleName(), java.time.Instant.now());
         } catch (Exception e) {
             taskStatistics.handleException(e);
+            LOGGER.warn("{} storage failure at {} (tooMany={})",
+                    getClass().getSimpleName(), java.time.Instant.now(), taskStatistics.hasTooManyExceptions());
             boolean isStorageException = e instanceof StorageException;
             if (taskStatistics.hasTooManyExceptions()) {
-                if (isStorageException) {
-                    LOGGER.error("FATAL - JobRunr encountered too many storage exceptions. Shutting down. Did you know JobRunr Pro has built-in database fault tolerance? Check out https://www.jobrunr.io/en/documentation/pro/database-fault-tolerance/", e);
+                if (isStorageException && backgroundJobServer.isStorageOutageInProgress()) {   // NEW
+                    LOGGER.warn("JobRunr encountered many storage exceptions during a tolerated storage outage. Waiting for the StorageProvider to recover.", e);
                 } else {
-                    LOGGER.error("FATAL - JobRunr encountered too many processing exceptions. Shutting down.", shouldNotHappenException(e));
+                    if (isStorageException) {
+                        LOGGER.error("FATAL - JobRunr encountered too many storage exceptions. Shutting down. Did you know JobRunr Pro has built-in database fault tolerance? Check out https://www.jobrunr.io/en/documentation/pro/database-fault-tolerance/", e);
+                    } else {
+                        LOGGER.error("FATAL - JobRunr encountered too many processing exceptions. Shutting down.", shouldNotHappenException(e));
+                    }
+                    backgroundJobServer.stop();
                 }
-                backgroundJobServer.stop();
             } else if (isStorageException && taskStatistics.hasManyExceptions()) {
                 LOGGER.warn("JobRunr encountered many exceptions related to your StorageProvider. If exceptions continue, processing will stop.", e);
             } else if (isStorageException && taskStatistics.hasExceptions()) {

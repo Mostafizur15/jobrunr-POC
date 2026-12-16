@@ -32,6 +32,7 @@ public class TaskStatistics {
 
     public void handleException(Exception e) {
         exceptionCounter++;
+        LOGGER.warn("Exception count now:{}", exceptionCounter);
         dashboardNotificationManager.handle(e);
     }
 

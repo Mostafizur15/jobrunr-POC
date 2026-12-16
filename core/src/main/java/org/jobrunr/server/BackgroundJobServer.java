@@ -87,6 +87,16 @@ public class BackgroundJobServer implements BackgroundJobServerMBean {
     private volatile PlatformThreadPoolJobRunrExecutor zookeeperThreadPool;
     private JobRunrExecutor jobExecutor;
 
+    private volatile boolean storageOutageInProgress;
+
+    public boolean isStorageOutageInProgress() {
+        return storageOutageInProgress;
+    }
+
+    void setStorageOutageInProgress(boolean storageOutageInProgress) {
+        this.storageOutageInProgress = storageOutageInProgress;
+    }
+
     public BackgroundJobServer(StorageProvider storageProvider, JsonMapper jsonMapper, JobActivator jobActivator, BackgroundJobServerConfiguration configuration) {
         this(storageProvider, jsonMapper, jobActivator, new BackgroundJobServerConfigurationReader(configuration));
     }
